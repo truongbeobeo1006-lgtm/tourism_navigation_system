@@ -1011,7 +1011,7 @@ let availableVoices = [];
 let hasUserInteracted = false;
 
 const CONFIG = {
-  API_GATEWAY_URL: 'http://' + (window.location.hostname || 'localhost') + ':8080',
+  API_GATEWAY_URL: (window.location.protocol === 'file:' ? 'http://localhost:3000' : ''),
   REALTIME_URL: '/api/event',
   DEFAULT_CENTER: [10.77692, 106.69531], // Dinh Độc Lập
   GEOFENCE_RADIUS_M: 30,
