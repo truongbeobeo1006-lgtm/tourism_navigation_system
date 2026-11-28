@@ -366,6 +366,220 @@ function savePersistentStats() {
 
 loadPersistentStats();
 
+let pgPoiSyncReady = false;
+
+function loadMultilangSeedsFromAppJs() {
+  try {
+    const appJsPath = path.join(__dirname, 'app.js');
+    const src = fs.readFileSync(appJsPath, 'utf8');
+    const match = src.match(/const\s+POI_MULTILANG_SCRIPTS\s*=\s*(\{[\s\S]*?\n\});/);
+    if (!match) return {};
+    const vm = require('vm');
+    const sandbox = {};
+    vm.runInNewContext('var POI_MULTILANG_SCRIPTS = ' + match[1] + ';', sandbox);
+    return sandbox.POI_MULTILANG_SCRIPTS || {};
+  } catch (err) {
+    console.warn('[AUDIO SEED] Không đọc được POI_MULTILANG_SCRIPTS từ app.js:', err.message);
+    return {};
+  }
+}
+
+function findSeedScriptsForPoi(poiName, seeds) {
+  const n = (poiName || '').toLowerCase();
+  for (const entry of Object.values(seeds)) {
+    const viName = (entry && entry.name && entry.name.vi || '').toLowerCase();
+    if (viName && (viName === n || n.includes(viName) || viName.includes(n))) {
+      return entry.script || null;
+    }
+  }
+  return null;
+}
+
+async function ensureInitialPoisInPostgres() {
+  if (!pgPool) return false;
+  if (pgPoiSyncReady) return true;
+  try {
+    const existing = await pgPool.query('SELECT id, name FROM pois');
+    const idByName = new Map(existing.rows.map(r => [r.name, r.id]));
+    for (const p of managedPois) {
+      if (p.name && !idByName.has(p.name)) {
+        const ins = await pgPool.query(
+          'INSERT INTO pois (name, lat, lng, radius_m, is_active) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+          [p.name, Number(p.lat) || 10.77692, Number(p.lng) || 106.69531, Number(p.radiusM) || 30, p.isActive !== false]
+        );
+        idByName.set(p.name, ins.rows[0].id);
+      }
+    }
+
+    // Seed tất cả ttsScript đa ngôn ngữ vào bảng poi_audio_contents (nếu chưa có)
+    const seeds = loadMultilangSeedsFromAppJs();
+    for (const [poiName, poiId] of idByName.entries()) {
+      const m = managedPois.find(x => x.name === poiName);
+      const langMap = {};
+      const seedScripts = findSeedScriptsForPoi(poiName, seeds);
+      if (seedScripts) {
+        for (const [lang, text] of Object.entries(seedScripts)) {
+          if (text) langMap[lang] = text;
+        }
+      }
+      if (m && m.ttsScript && !langMap.vi) {
+        langMap.vi = m.ttsScript;
+      }
+      if (m && m.customScripts) {
+        for (const [lang, text] of Object.entries(m.customScripts)) {
+          if (text) langMap[lang] = text;
+        }
+      }
+      const dur = (m && Number(m.durationSec)) || 60;
+      for (const [lang, scriptText] of Object.entries(langMap)) {
+        const audioUrl = (m && m.customAudioUrls && m.customAudioUrls[lang]) || (lang === 'vi' && m ? m.audioUrl : null) || null;
+        await pgPool.query(
+          `INSERT INTO poi_audio_contents (poi_id, lang_code, audio_url, tts_script, duration_sec)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (poi_id, lang_code) DO NOTHING`,
+          [poiId, lang.slice(0, 10), audioUrl, scriptText, dur]
+        );
+      }
+    }
+
+    pgPoiSyncReady = true;
+    return true;
+  } catch (err) {
+    console.warn('[POSTGRES] Lỗi đồng bộ POI ban đầu:', err.message);
+    return false;
+  }
+}
+
+async function syncPoisFromPostgres() {
+  if (!pgPool) return;
+  const ready = await ensureInitialPoisInPostgres();
+  if (!ready) return;
+  try {
+    const res = await pgPool.query('SELECT id, name, lat, lng, radius_m, is_active FROM pois ORDER BY name ASC');
+    const audioRes = await pgPool.query('SELECT poi_id, lang_code, audio_url, tts_script, duration_sec FROM poi_audio_contents ORDER BY lang_code ASC');
+
+    const audioByPoiId = new Map();
+    for (const a of audioRes.rows) {
+      if (!audioByPoiId.has(a.poi_id)) {
+        audioByPoiId.set(a.poi_id, { scripts: {}, urls: {}, langs: [], durationSec: null });
+      }
+      const bucket = audioByPoiId.get(a.poi_id);
+      const lang = (a.lang_code || 'vi').toLowerCase();
+      if (a.tts_script) bucket.scripts[lang] = a.tts_script;
+      if (a.audio_url) bucket.urls[lang] = a.audio_url;
+      if (!bucket.langs.includes(lang)) bucket.langs.push(lang);
+      if (a.duration_sec && (!bucket.durationSec || lang === 'vi')) {
+        bucket.durationSec = Number(a.duration_sec);
+      }
+    }
+
+    const dbRows = res.rows;
+    const dbByName = new Map(dbRows.map(r => [r.name, r]));
+    let changed = false;
+
+    const applyAudioToPoi = (poiObj, dbRowId) => {
+      const bucket = audioByPoiId.get(dbRowId);
+      if (!bucket) return false;
+      let audioChanged = false;
+      const prevScripts = JSON.stringify(poiObj.customScripts || {});
+      const prevUrls = JSON.stringify(poiObj.customAudioUrls || {});
+      const nextScripts = { ...(poiObj.customScripts || {}), ...bucket.scripts };
+      const nextUrls = { ...(poiObj.customAudioUrls || {}), ...bucket.urls };
+      if (JSON.stringify(nextScripts) !== prevScripts) {
+        poiObj.customScripts = nextScripts;
+        audioChanged = true;
+      }
+      if (JSON.stringify(nextUrls) !== prevUrls) {
+        poiObj.customAudioUrls = nextUrls;
+        audioChanged = true;
+      }
+      if (nextScripts.vi && poiObj.ttsScript !== nextScripts.vi) {
+        poiObj.ttsScript = nextScripts.vi;
+        audioChanged = true;
+      }
+      if (nextUrls.vi && poiObj.audioUrl !== nextUrls.vi) {
+        poiObj.audioUrl = nextUrls.vi;
+        audioChanged = true;
+      }
+      if (bucket.durationSec && poiObj.durationSec !== bucket.durationSec) {
+        poiObj.durationSec = bucket.durationSec;
+        audioChanged = true;
+      }
+      if (bucket.langs.length > 0) {
+        const mergedLangs = Array.from(new Set([...(poiObj.availableLanguages || ['vi']), ...bucket.langs]));
+        if (JSON.stringify(mergedLangs) !== JSON.stringify(poiObj.availableLanguages || [])) {
+          poiObj.availableLanguages = mergedLangs;
+          audioChanged = true;
+        }
+      }
+      return audioChanged;
+    };
+
+    // 1. Xóa khỏi managedPois nếu đã bị xóa trong PostgreSQL và cập nhật thông tin nếu bị sửa
+    const nextList = [];
+    for (const p of managedPois) {
+      const dbRow = dbByName.get(p.name);
+      if (!dbRow) {
+        changed = true;
+        console.log('[POI SYNC] Đã xóa POI theo PostgreSQL:', p.name);
+        continue;
+      }
+      const dbLat = Number(dbRow.lat);
+      const dbLng = Number(dbRow.lng);
+      const dbRadius = Number(dbRow.radius_m) || 30;
+      const dbActive = dbRow.is_active !== false;
+      if (p.lat !== dbLat || p.lng !== dbLng || (p.radiusM || 30) !== dbRadius || (p.isActive !== false) !== dbActive) {
+        p.lat = dbLat;
+        p.lng = dbLng;
+        p.radiusM = dbRadius;
+        p.isActive = dbActive;
+        changed = true;
+      }
+      if (applyAudioToPoi(p, dbRow.id)) {
+        changed = true;
+      }
+      nextList.push(p);
+    }
+
+    // 2. Thêm mới nếu có POI vừa được INSERT trực tiếp trong PostgreSQL
+    const currentNames = new Set(nextList.map(p => p.name));
+    for (const r of dbRows) {
+      if (!currentNames.has(r.name)) {
+        const newItem = {
+          id: 'pg-' + r.id,
+          name: r.name,
+          address: 'Quận 1, TP. Hồ Chí Minh',
+          lat: Number(r.lat),
+          lng: Number(r.lng),
+          radiusM: Number(r.radius_m) || 30,
+          isActive: r.is_active !== false,
+          imageUrl: 'https://images.unsplash.com/photo-1583417319070-4a69db38a482?w=300&auto=format&fit=crop&q=80',
+          ttsScript: 'Chào mừng bạn đến ' + r.name + '.',
+          durationSec: 60,
+          audioUrl: null,
+          availableLanguages: ['vi'],
+          customScripts: {},
+          customAudioUrls: {}
+        };
+        applyAudioToPoi(newItem, r.id);
+        nextList.push(newItem);
+        changed = true;
+        console.log('[POI SYNC] Đã thêm POI mới từ PostgreSQL:', r.name);
+      }
+    }
+
+    if (changed) {
+      managedPois = nextList;
+      poisVersion = Date.now();
+      savePersistentStats();
+    }
+  } catch (err) {
+    console.warn('[POSTGRES] Lỗi đồng bộ danh sách POI:', err.message);
+  }
+}
+
+ensureInitialPoisInPostgres();
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -378,7 +592,7 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   // CORS Headers cho mọi request (Hỗ trợ 100% khi mở trực tiếp file:// trên máy tính)
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -484,14 +698,16 @@ const server = http.createServer((req, res) => {
   }
 
 
-  // ================= 0B. API QUẢN LÝ & ĐỒNG BỘ POI (ADMIN <-> CLIENT) =================
+  // ================= 0B. API QUẢN LÝ & ĐỒNG BỘ POI (ADMIN <-> CLIENT <-> POSTGRES) =================
   if (rawUrl === '/api/v1/pois/all' && req.method === 'GET') {
+    await syncPoisFromPostgres();
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(managedPois));
     return;
   }
 
   if (rawUrl === '/api/v1/pois' && req.method === 'GET') {
+    await syncPoisFromPostgres();
     const activeList = managedPois.filter(p => p.isActive !== false);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(activeList));
@@ -521,6 +737,25 @@ const server = http.createServer((req, res) => {
           customAudioUrls: {}
         };
         managedPois.push(newPoi);
+        if (pgPool) {
+          pgPool.query(
+            `WITH ins AS (
+               INSERT INTO pois (name, lat, lng, radius_m, is_active)
+               SELECT $1, $2, $3, $4, $5
+               WHERE NOT EXISTS (SELECT 1 FROM pois WHERE name = $1)
+               RETURNING id
+             ), target AS (
+               SELECT id FROM ins UNION ALL SELECT id FROM pois WHERE name = $1 LIMIT 1
+             )
+             INSERT INTO poi_audio_contents (poi_id, lang_code, audio_url, tts_script, duration_sec)
+             SELECT id, 'vi', $6, $7, $8 FROM target
+             ON CONFLICT (poi_id, lang_code) DO UPDATE SET
+               tts_script = EXCLUDED.tts_script,
+               audio_url = COALESCE(EXCLUDED.audio_url, poi_audio_contents.audio_url),
+               duration_sec = EXCLUDED.duration_sec`,
+            [newPoi.name, newPoi.lat, newPoi.lng, newPoi.radiusM, newPoi.isActive, newPoi.audioUrl, newPoi.ttsScript, newPoi.durationSec]
+          ).catch(err => console.warn('[POSTGRES] Lỗi thêm POI/audio:', err.message));
+        }
         poisVersion = Date.now();
         savePersistentStats();
         console.log('[POI CRUD] Created POI:', newPoi.id, newPoi.name);
@@ -565,6 +800,18 @@ const server = http.createServer((req, res) => {
         if (!Array.isArray(poi.availableLanguages)) poi.availableLanguages = ['vi'];
         if (!poi.availableLanguages.includes(lang)) poi.availableLanguages.push(lang);
 
+        if (pgPool) {
+          pgPool.query(
+            `INSERT INTO poi_audio_contents (poi_id, lang_code, audio_url, tts_script, duration_sec)
+             SELECT id, $2, $3, $4, $5 FROM pois WHERE name = $1
+             ON CONFLICT (poi_id, lang_code) DO UPDATE SET
+               audio_url = COALESCE(NULLIF($3, ''), poi_audio_contents.audio_url),
+               tts_script = COALESCE(NULLIF($4, ''), poi_audio_contents.tts_script),
+               duration_sec = COALESCE($5, poi_audio_contents.duration_sec)`,
+            [poi.name, lang.slice(0, 10), (payload.audioUrl || '').trim() || null, (payload.ttsScript || '').trim() || null, payload.durationSec ? Number(payload.durationSec) : null]
+          ).catch(err => console.warn('[POSTGRES] Lỗi lưu poi_audio_contents:', err.message));
+        }
+
         poisVersion = Date.now();
         savePersistentStats();
         console.log('[POI AUDIO] Saved audio for POI:', poiId, 'lang:', lang);
@@ -593,6 +840,7 @@ const server = http.createServer((req, res) => {
             res.end(JSON.stringify({ error: 'Không tìm thấy POI: ' + poiId }));
             return;
           }
+          const oldName = poi.name;
           if (payload.name !== undefined) poi.name = payload.name;
           if (payload.lat !== undefined) poi.lat = Number(payload.lat);
           if (payload.lng !== undefined) poi.lng = Number(payload.lng);
@@ -600,6 +848,12 @@ const server = http.createServer((req, res) => {
           if (payload.isActive !== undefined) poi.isActive = Boolean(payload.isActive);
           if (payload.imageUrl !== undefined && payload.imageUrl !== '') poi.imageUrl = payload.imageUrl;
 
+          if (pgPool) {
+            pgPool.query(
+              'UPDATE pois SET name = $1, lat = $2, lng = $3, radius_m = $4, is_active = $5 WHERE name = $6',
+              [poi.name, poi.lat, poi.lng, poi.radiusM, poi.isActive, oldName]
+            ).catch(err => console.warn('[POSTGRES] Lỗi cập nhật POI:', err.message));
+          }
           poisVersion = Date.now();
           savePersistentStats();
           console.log('[POI CRUD] Updated POI:', poi.id, poi.name);
@@ -614,6 +868,19 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'DELETE') {
+      const target = managedPois.find(p => p.id === poiId);
+      if (pgPool && target) {
+        try {
+          await pgPool.query('DELETE FROM pois WHERE name = $1', [target.name]);
+        } catch (err) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            error: 'Không thể xóa POI vì đang có dữ liệu ràng buộc trong database',
+            detail: err.message
+          }));
+          return;
+        }
+      }
       const beforeLen = managedPois.length;
       managedPois = managedPois.filter(p => p.id !== poiId);
       if (managedPois.length !== beforeLen) {
@@ -715,6 +982,7 @@ const server = http.createServer((req, res) => {
       else webCount++;
     }
 
+    await syncPoisFromPostgres();
     queryRealtimeStatsFromPostgres().then((pgStats) => {
       const listensObj = {};
       for (const [k, v] of poiListens.entries()) {

@@ -824,17 +824,27 @@ function getLocalizedPoi(poi, lang) {
   if (!poi) return poi;
   const l = lang || state.selectedLang || 'vi';
   const multilang = findPoiMultilang(poi);
-  if (!multilang) return poi;
+  const customScript = (poi.customScripts && poi.customScripts[l]) ? poi.customScripts[l] : null;
+  const customAudio = (poi.customAudioUrls && poi.customAudioUrls[l]) ? poi.customAudioUrls[l] : null;
+
+  if (!multilang) {
+    return {
+      ...poi,
+      ttsScript: customScript || poi.ttsScript || poi.name,
+      audioUrl: customAudio || poi.audioUrl || null
+    };
+  }
 
   const locName = (multilang.name && multilang.name[l]) ? multilang.name[l] : poi.name;
   const locAddr = (multilang.address && multilang.address[l]) ? multilang.address[l] : (poi.address || poi.category || 'TP. Hồ Chí Minh');
-  const locScript = (multilang.script && multilang.script[l]) ? multilang.script[l] : (poi.ttsScript || locName);
+  const locScript = customScript || ((multilang.script && multilang.script[l]) ? multilang.script[l] : (poi.ttsScript || locName));
 
   return {
     ...poi,
     name: locName,
     address: locAddr,
-    ttsScript: locScript
+    ttsScript: locScript,
+    audioUrl: customAudio || poi.audioUrl || null
   };
 }
 
