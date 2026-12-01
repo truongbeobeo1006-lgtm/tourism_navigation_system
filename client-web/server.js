@@ -607,6 +607,39 @@ const server = http.createServer(async (req, res) => {
 
   const rawUrl = req.url.split('?')[0];
 
+  // Proxy Tracking Service qua Cloudflare HTTPS (/api/tracking/routes -> 127.0.0.1:8083/api/routes)
+  const routeProxyPrefix = '/api/tracking/routes';
+  if (rawUrl === routeProxyPrefix || rawUrl.startsWith(routeProxyPrefix + '/')) {
+    const upstreamPath = req.url.replace(/^\/api\/tracking\/routes/, '/api/routes');
+    const proxyReq = http.request({
+      hostname: '127.0.0.1',
+      port: 8083,
+      path: upstreamPath,
+      method: req.method,
+      headers: {
+        'Content-Type': req.headers['content-type'] || 'application/json',
+        'Accept': req.headers.accept || 'application/json'
+      }
+    }, (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, {
+        'Content-Type': proxyRes.headers['content-type'] || 'application/json'
+      });
+      proxyRes.pipe(res);
+    });
+    proxyReq.on('error', (error) => {
+      console.error('[TRACKING PROXY ERROR]', error.message);
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({
+          message: 'Không kết nối được Tracking Service',
+          error: error.message
+        }));
+      }
+    });
+    req.pipe(proxyReq);
+    return;
+  }
+
   // ================= 0. API TUNNEL & NETWORK URLS =================
   if (rawUrl === '/api/tunnel-url' && req.method === 'GET') {
     let tunnelUrl = 'https://hosting-extensions-fact-shot.trycloudflare.com';

@@ -2200,6 +2200,33 @@ async function loadRoutes() {
       card.appendChild(title);
       card.appendChild(description);
 
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.textContent = 'Sửa tuyến đường';
+      editBtn.style.cssText =
+        'padding:8px 14px;margin:8px 8px 0 0;border:0;border-radius:8px;background:#0284c7;color:white;cursor:pointer;';
+      editBtn.addEventListener('click', () => {
+        if (typeof editRoute === 'function') {
+          editRoute(route);
+        } else {
+          alert('Không tìm thấy chức năng chỉnh sửa tuyến đường.');
+        }
+      });
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.textContent = 'Xóa tuyến đường';
+      deleteBtn.style.cssText =
+        'padding:8px 14px;margin:8px 0 0;border:0;border-radius:8px;background:#dc2626;color:white;cursor:pointer;';
+      deleteBtn.addEventListener('click', async () => {
+        if (typeof deleteRoute === 'function') {
+          await deleteRoute(route.id);
+          await loadRoutes();
+        }
+      });
+
+      card.append(editBtn, deleteBtn);
+
       toursList.appendChild(card);
     });
 
