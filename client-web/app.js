@@ -1194,6 +1194,13 @@ window.addEventListener('DOMContentLoaded', () => {
   fetchPois();
   // Automatically start requesting and tracking real GPS from device
   startGpsTracking();
+
+  const MAX_USE_MS = 2 * 60 * 1000;
+  setTimeout(() => {
+    if (typeof stopPlayback === 'function') stopPlayback();
+    if (state.watchId !== null) navigator.geolocation.clearWatch(state.watchId);
+    document.body.innerHTML = '<div style="font-family:sans-serif;text-align:center;padding:48px"><h2>⏱️ Đã hết thời gian sử dụng</h2><p>Phiên trải nghiệm của bạn đã kết thúc.</p></div>';
+  }, MAX_USE_MS);
 });
 
 function loadSpeechVoices() {
